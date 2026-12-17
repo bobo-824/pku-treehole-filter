@@ -293,7 +293,10 @@ async function openPostWindow(pid: number): Promise<void> {
   await window.loadURL(`${OFFICIAL_ORIGIN}/ch/web/pages/postDetail?pid=${pid}`);
 }
 
-async function syncFeed(deep: boolean): Promise<{ ok: boolean; error?: string; complete?: boolean }> {
+async function syncFeed(
+  deep: boolean,
+  since?: number,
+): Promise<{ ok: boolean; error?: string; complete?: boolean }> {
   if (isSyncing) return { ok: false, error: '正在更新，请稍候。' };
   isSyncing = true;
   lastError = null;
@@ -319,6 +322,10 @@ async function syncFeed(deep: boolean): Promise<{ ok: boolean; error?: string; c
         break;
       }
       if (result.lastPage && page >= result.lastPage) {
+        completed = true;
+        break;
+      }
+      if (deep && since !== undefined && result.posts.every((post) => post.timestamp <= 0 || post.timestamp < since)) {
         completed = true;
         break;
       }
@@ -365,30 +372,41 @@ function restartPollTimer(): void {
   }, milliseconds);
 }
 
+function scheduleReportRetry(key: string): void {
+  const attempts = (reportRetryAttempts.get(key) ?? 0) + 1;
+  const retryMinutes = [5, 15, 60][Math.min(attempts - 1, 2)];
+  reportRetryAttempts.set(key, attempts);
+  reportRetryAt.set(key, Date.now() + retryMinutes * 60 * 1000);
+}
+
 async function checkReports(): Promise<void> {
   if (isCheckingReports || isSyncing) return;
   isCheckingReports = true;
   try {
     const now = Date.now();
     if (db.getPostCount() === 0 && !db.getMeta('lastSyncAt')) return;
+    const today = new Date(now).toDateString();
     const candidates = dueReportTimes(now).filter((scheduledAt) => {
       const key = reportKey(scheduledAt);
       const existing = db.getReport(key);
-      if (!existing) return true;
-      if (existing.complete) return false;
+      if (existing?.complete) return false;
+      // 迟到的报告已经拿不到当时的数据，重试只会反复拉取整站帖子。
+      if (existing && new Date(scheduledAt).toDateString() !== today) return false;
       const attempts = reportRetryAttempts.get(key) ?? 0;
       return attempts < 3 && now >= (reportRetryAt.get(key) ?? 0);
     });
-    const today = new Date(now).toDateString();
     if (!candidates.length) {
       db.cleanup(now);
       return;
     }
 
+    const earliest = new Date(Math.min(...candidates));
+    earliest.setHours(0, 0, 0, 0);
+
     let syncOk = false;
     if (await client.hasToken()) {
       if (isSyncing) return;
-      const result = await syncFeed(true);
+      const result = await syncFeed(true, earliest.getTime());
       syncOk = result.ok && result.complete === true;
     }
 
@@ -398,6 +416,9 @@ async function checkReports(): Promise<void> {
       const end = start.getTime() + 24 * 60 * 60 * 1000 - 1;
       return new Date(scheduledAt).toDateString() === today || db.hasDataBetween(start.getTime(), end);
     });
+    for (const scheduledAt of candidates) {
+      if (!eligible.includes(scheduledAt)) scheduleReportRetry(reportKey(scheduledAt));
+    }
     if (!eligible.length) {
       db.cleanup(now);
       return;
@@ -416,10 +437,7 @@ async function checkReports(): Promise<void> {
         reportRetryAt.delete(key);
         reportRetryAttempts.delete(key);
       } else {
-        const attempts = (reportRetryAttempts.get(key) ?? 0) + 1;
-        const retryMinutes = [5, 15, 60][Math.min(attempts - 1, 2)];
-        reportRetryAttempts.set(key, attempts);
-        reportRetryAt.set(key, Date.now() + retryMinutes * 60 * 1000);
+        scheduleReportRetry(key);
       }
       if (!previous || report.complete) createdKey = key;
     }

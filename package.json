@@ -1,6 +1,6 @@
 {
   "name": "pku-treehole-filter",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "description": "北大树洞本地筛选与每日报告工具",
   "main": "dist/main/main.js",

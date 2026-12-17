@@ -444,6 +444,15 @@ export class LocalDatabase {
     this.db.run('DELETE FROM reports WHERE scheduled_at < ?', [reportCutoff]);
     this.db.run('DELETE FROM snapshots WHERE captured_at < ?', [dataCutoff]);
     this.db.run('DELETE FROM posts WHERE last_seen_at < ?', [dataCutoff]);
+    this.reclaimSpace();
     this.scheduleSave();
+  }
+
+  // 删除只是把页放进空闲列表，文件不会变小；空闲页占比高时重写一次，让占用真正回落。
+  private reclaimSpace(): void {
+    const pageCount = Number(this.all<{ page_count: number }>('PRAGMA page_count')[0]?.page_count ?? 0);
+    const freePages = Number(this.all<{ freelist_count: number }>('PRAGMA freelist_count')[0]?.freelist_count ?? 0);
+    if (freePages < 256 || freePages / pageCount < 0.2) return;
+    this.db.run('VACUUM');
   }
 }
