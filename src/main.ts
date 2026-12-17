@@ -296,7 +296,7 @@ async function openPostWindow(pid: number): Promise<void> {
 async function syncFeed(
   deep: boolean,
   since?: number,
-): Promise<{ ok: boolean; error?: string; complete?: boolean }> {
+): Promise<{ ok: boolean; error?: string; complete?: boolean; oldest?: number }> {
   if (isSyncing) return { ok: false, error: '正在更新，请稍候。' };
   isSyncing = true;
   lastError = null;
@@ -309,12 +309,15 @@ async function syncFeed(
     const maxPages = deep ? 80 : 4;
     let unchangedPages = 0;
     let completed = false;
+    let oldest = Number.MAX_SAFE_INTEGER;
     for (let page = 1; page <= maxPages; page += 1) {
       const result = await client.fetchFeedPage(page, 50);
       if (!result.posts.length) {
         completed = true;
         break;
       }
+      const lastPost = result.posts[result.posts.length - 1];
+      if (lastPost.timestamp > 0 && lastPost.timestamp < oldest) oldest = lastPost.timestamp;
       const pageChanged = db.upsertPosts(result.posts, Date.now());
       unchangedPages = pageChanged === 0 ? unchangedPages + 1 : 0;
       if (!deep && unchangedPages >= 2 && page >= 3) {
@@ -334,12 +337,14 @@ async function syncFeed(
     if (deep && !completed) {
       const next = await client.fetchFeedPage(maxPages + 1, 50);
       completed = !next.posts.length || Boolean(next.lastPage && maxPages + 1 >= next.lastPage);
+      const lastPost = next.posts[next.posts.length - 1];
+      if (lastPost && lastPost.timestamp > 0 && lastPost.timestamp < oldest) oldest = lastPost.timestamp;
     }
     db.setMeta('lastSyncAt', String(Date.now()));
     db.flush();
     lastError = null;
     authExpiryNotified = false;
-    return { ok: true, complete: completed };
+    return { ok: true, complete: completed, oldest };
   } catch (error) {
     if (error instanceof AuthExpiredError) {
       lastError = error.message;
@@ -386,52 +391,47 @@ async function checkReports(): Promise<void> {
     const now = Date.now();
     if (db.getPostCount() === 0 && !db.getMeta('lastSyncAt')) return;
     const today = new Date(now).toDateString();
+    const isToday = (scheduledAt: number): boolean => new Date(scheduledAt).toDateString() === today;
     const candidates = dueReportTimes(now).filter((scheduledAt) => {
       const key = reportKey(scheduledAt);
       const existing = db.getReport(key);
       if (existing?.complete) return false;
       // 迟到的报告已经拿不到当时的数据，重试只会反复拉取整站帖子。
-      if (existing && new Date(scheduledAt).toDateString() !== today) return false;
+      if (existing && !isToday(scheduledAt)) return false;
       const attempts = reportRetryAttempts.get(key) ?? 0;
       return attempts < 3 && now >= (reportRetryAt.get(key) ?? 0);
     });
-    if (!candidates.length) {
-      db.cleanup(now);
-      return;
-    }
-
-    const earliest = new Date(Math.min(...candidates));
-    earliest.setHours(0, 0, 0, 0);
-
-    let syncOk = false;
-    if (await client.hasToken()) {
-      if (isSyncing) return;
-      const result = await syncFeed(true, earliest.getTime());
-      syncOk = result.ok && result.complete === true;
-    }
-
+    // 只有当天或本地已有数据的那天才能出报告；深度同步回溯不到更早的缺口。
     const eligible = candidates.filter((scheduledAt) => {
+      if (isToday(scheduledAt)) return true;
       const start = new Date(scheduledAt);
       start.setHours(0, 0, 0, 0);
-      const end = start.getTime() + 24 * 60 * 60 * 1000 - 1;
-      return new Date(scheduledAt).toDateString() === today || db.hasDataBetween(start.getTime(), end);
+      return db.hasDataBetween(start.getTime(), start.getTime() + 24 * 60 * 60 * 1000 - 1);
     });
-    for (const scheduledAt of candidates) {
-      if (!eligible.includes(scheduledAt)) scheduleReportRetry(reportKey(scheduledAt));
-    }
     if (!eligible.length) {
       db.cleanup(now);
       return;
     }
 
+    const earliest = new Date(Math.min(...eligible));
+    earliest.setHours(0, 0, 0, 0);
+    const startOfToday = new Date(now);
+    startOfToday.setHours(0, 0, 0, 0);
+
+    let coveredToday = false;
+    if (eligible.some(isToday) && (await client.hasToken())) {
+      if (isSyncing) return;
+      const result = await syncFeed(true, earliest.getTime());
+      coveredToday =
+        result.ok && (result.complete === true || (result.oldest ?? Number.MAX_SAFE_INTEGER) < startOfToday.getTime());
+    }
+
     let createdKey: string | null = null;
-    const currentDay = new Date().toDateString();
     for (const scheduledAt of eligible) {
       const key = reportKey(scheduledAt);
       const previous = db.getReport(key);
       const late = Date.now() - scheduledAt > 5 * 60 * 1000;
-      const reportIsToday = new Date(scheduledAt).toDateString() === currentDay;
-      const report = buildReport(db, settings, scheduledAt, syncOk && (!late || reportIsToday));
+      const report = buildReport(db, settings, scheduledAt, coveredToday && (!late || isToday(scheduledAt)));
       db.saveReport(report);
       if (report.complete) {
         reportRetryAt.delete(key);
